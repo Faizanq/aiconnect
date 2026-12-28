@@ -66,20 +66,67 @@ test('an excluded path may name a query string, for a site that serves every pag
   assert.deepEqual(hebrew.map(({ url }) => url), ['/delivery']);
 });
 
-test('the sitemaps of a sitemap index, as next-sitemap writes it, are read from the running copy', async () => {
+// Serves each address of `files` and answers 404 at any other. Returns the addresses read, in order.
+function serve(files) {
   const read = [];
   globalThis.fetch = async (url) => {
     read.push(String(url));
-    const { pathname } = new URL(url);
-    if (pathname === '/sitemap.xml') {
-      return new Response(`<sitemapindex><sitemap><loc>${ORIGIN}/sitemap-0.xml</loc></sitemap></sitemapindex>`);
-    }
-    if (pathname === '/sitemap-0.xml') {
-      return new Response(`<urlset><url><loc>${ORIGIN}/delivery</loc></url></urlset>`);
-    }
-    return new Response(PAGES[pathname]);
+    assert.ok(read.length < 50, 'the sitemaps are read without end');
+    const body = files[String(url)];
+    return new Response(body ?? 'Not found', { status: body === undefined ? 404 : 200 });
   };
+  return read;
+}
+
+const indexOf = (...urls) => `<sitemapindex>${urls.map((url) => `<sitemap><loc>${url}</loc></sitemap>`).join('')}</sitemapindex>`;
+const urlsetOf = (...urls) => `<urlset>${urls.map((url) => `<url><loc>${url}</loc></url>`).join('')}</urlset>`;
+
+const COPY = {
+  [`${LOCAL}/sitemap-0.xml`]: urlsetOf(`${ORIGIN}/delivery`),
+  [`${LOCAL}/delivery`]: PAGES['/delivery'],
+};
+
+async function urlsFrom(files) {
+  const read = serve({ ...COPY, ...files });
   const pages = await collectPages({ sitemapUrl: `${LOCAL}/sitemap.xml`, origin: LOCAL });
-  assert.deepEqual(pages.map(({ url }) => url), ['/delivery']);
+  return { read, urls: pages.map(({ url }) => url) };
+}
+
+test('the sitemaps of a sitemap index, as next-sitemap writes it, are read from the running copy', async () => {
+  const { read, urls } = await urlsFrom({ [`${LOCAL}/sitemap.xml`]: indexOf(`${ORIGIN}/sitemap-0.xml`) });
+  assert.deepEqual(urls, ['/delivery']);
   assert.deepEqual(read, [`${LOCAL}/sitemap.xml`, `${LOCAL}/sitemap-0.xml`, `${LOCAL}/delivery`]);
+});
+
+test('the /sitemap.xml of another host in an index is read from that host, not from the index again', async () => {
+  const docs = 'https://docs.shop.example';
+  const { read, urls } = await urlsFrom({
+    [`${LOCAL}/sitemap.xml`]: indexOf(`${ORIGIN}/sitemap-0.xml`, `${docs}/sitemap.xml`),
+    [`${docs}/sitemap.xml`]: indexOf(`${docs}/sitemap-guides.xml`),
+    [`${docs}/sitemap-guides.xml`]: urlsetOf(`${docs}/guide`),
+  });
+  assert.deepEqual(urls, ['/delivery']);
+  assert.ok(read.includes(`${docs}/sitemap-guides.xml`));
+  assert.equal(read.filter((url) => url === `${LOCAL}/sitemap.xml`).length, 1);
+});
+
+test('a sitemap the running copy does not serve is read from the address the index gives', async () => {
+  const people = `${ORIGIN}/people/sitemap.xml`;
+  const files = {
+    [`${LOCAL}/sitemap.xml`]: indexOf(`${ORIGIN}/sitemap-0.xml`, people),
+    [people]: urlsetOf(`${ORIGIN}/product?id=1`),
+    [`${LOCAL}/product?id=1`]: PAGES['/delivery'],
+  };
+  assert.deepEqual((await urlsFrom(files)).urls, ['/delivery', '/product?id=1']);
+  // A single-page app answers 200 with its page at every path.
+  const spa = { ...files, [`${LOCAL}/people/sitemap.xml`]: '<!doctype html><div id="root"></div>' };
+  assert.deepEqual((await urlsFrom(spa)).urls, ['/delivery', '/product?id=1']);
+  await assert.rejects(urlsFrom({ ...files, [people]: undefined }), /The sitemap answered 404: https:\/\/shop\.example\/people/);
+});
+
+test('two hosts that each list a /sitemap-0.xml do not put a page in the index twice', async () => {
+  const { urls } = await urlsFrom({
+    [`${LOCAL}/sitemap.xml`]: indexOf(`${ORIGIN}/sitemap-0.xml`, 'https://docs.shop.example/sitemap-0.xml'),
+  });
+  assert.deepEqual(urls, ['/delivery']);
 });

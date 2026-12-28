@@ -210,23 +210,51 @@ export function isNoindex(document, headers) {
   return false;
 }
 
-async function sitemapUrls(sitemapUrl) {
+const SITEMAP = /<(?:urlset|sitemapindex)\b/i;
+
+async function fetchSitemap(sitemapUrl) {
   const response = await fetch(sitemapUrl);
   if (!response.ok) {
     throw new Error(`The sitemap answered ${response.status}: ${sitemapUrl}`);
   }
-  const xml = await response.text();
+  return response.text();
+}
+
+// The sitemap at `sitemapUrl` when the running copy serves one there, else null. A copy that answers an unknown path
+// with a page, as a single-page app does, serves no sitemap at it.
+async function sitemapOfCopy(sitemapUrl) {
+  const response = await fetch(sitemapUrl);
+  const xml = response.ok ? await response.text() : '';
+  return SITEMAP.test(xml) ? xml : null;
+}
+
+// The addresses a sitemap lists. An index lists its sitemaps at the live site's address, as next-sitemap writes it, so
+// each is read from the running copy, as each page is read from `origin`. One the copy does not serve, such as the
+// sitemap of another app, is read from the address the index gives. `copies` holds the copy's sitemaps being read: a
+// listed address that leads back to one of them, such as the /sitemap.xml of another host, is not the copy's either.
+// It is empty once a sitemap was read from elsewhere, whose own list is then read as it stands.
+async function listedUrls(xml, copies) {
   const locations = [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)].map((match) => decodeEntities(match[1]));
-  if (/<sitemapindex\b/i.test(xml)) {
-    // An index lists its sitemaps at the live site's address, as next-sitemap writes it. Each is read from where the
-    // index was read, the running copy of the site, as each page is read from `origin`.
-    const nested = await Promise.all(locations.map((location) => {
-      const { pathname, search } = new URL(location);
-      return sitemapUrls(new URL(pathname + search, sitemapUrl).href);
-    }));
-    return nested.flat();
+  if (!/<sitemapindex\b/i.test(xml)) {
+    return locations;
   }
-  return locations;
+  const nested = await Promise.all(locations.map(async (location) => {
+    if (copies.length > 0) {
+      const { pathname, search } = new URL(location);
+      const copy = new URL(pathname + search, copies[0]).href;
+      const copyXml = copies.includes(copy) ? null : await sitemapOfCopy(copy);
+      if (copyXml !== null) {
+        return listedUrls(copyXml, [...copies, copy]);
+      }
+    }
+    return listedUrls(await fetchSitemap(location), []);
+  }));
+  // Two hosts may each list a /sitemap-0.xml, and both are then the copy's own: its pages are kept once.
+  return [...new Set(nested.flat())];
+}
+
+async function sitemapUrls(sitemapUrl) {
+  return listedUrls(await fetchSitemap(sitemapUrl), [new URL(sitemapUrl).href]);
 }
 
 // A path as a person writes it, since a sitemap percent-encodes the letters outside ASCII, in either case.
